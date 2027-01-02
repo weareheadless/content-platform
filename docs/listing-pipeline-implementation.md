@@ -456,17 +456,19 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   inferred currency. Check the eight resale asks, four removals and two
   additions for exact scope, provenance, dated notices and expiry.
   Report source correctness separately from the unchanged historical score.
-  Serve verified list prices, including struck list prices; keep offers separate.
+  Preserve every printed full price with its terms and source. A current
+  promotion is a price; struck-through amounts are historical, not active.
   Stored baseline 64/75; isolated corrections 67/75; required 72/75.
   The latest isolated check matched 69/75 sizes, 69/75 priced-unit counts
   and 263/313 extras with zero provider calls. Of eight resale asks,
   only Magia 102G and AAK G01 had verified exact asks in that check.
-  Three withdrawn Sonni cases and five Cocay Óox/Xacté promotional references
-  remain misses. Keep all 75, references and threshold fixed. Leave #28 open
-  and continue #26/#27. Even three newly evidenced Sonni matches would reach
-  only 70/75 if the five promotional references still conflict with policy.
-  Revisit those references on new matching evidence or explicit direction
-  on the acceptance metric. Never substitute an offer to pass the benchmark.
+  A separate fake-reader replay against checksum-matched originals scored
+  68/75, not automated acceptance. Xacté prints four plans and limits the
+  promotion to one more sale. Its three reference minima use only 20/80.
+  Cocay Óox page 2 prints PREVENTA 2,999,000–3,399,000; the reference uses
+  3,199,000–3,599,000. Currency is inferred, not printed. With three withdrawn
+  Sonni cases these are seven misses. Keep all 75 references and the threshold
+  fixed. Leave #28 open and continue #26/#27. Never select a plan to pass.
 
 ### Verification and handoff
 

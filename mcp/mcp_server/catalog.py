@@ -2248,6 +2248,13 @@ def _build_structured(slug: str, documents: list[dict],
        standalone_text=document_text_by_id.get(standalone_id, ""))
     price_fact = resolved_view.get("price") or {}
     price_range = resolved_view.get("price_range")
+    if price_fact.get("source_kind") == "price_list" and price_fact.get("amount_min") is not None:
+        terms = [{key: group.get(key) for key in (
+            "source", "scope", "as_of", "list_date", "date_basis", "stale",
+            "currency", "currency_basis", "notice", "price_options")}
+            for group in current.get("groups", []) if group.get("price_options")]
+        if terms:
+            price_fact = {**price_fact, "terms": terms}
     currency = resolved_view.get("currency")
     currency_source = resolved_view.get("currency_source") or "none"
     size_m2_min = resolved_view.get("size_m2_min")

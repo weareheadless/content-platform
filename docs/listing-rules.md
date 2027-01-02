@@ -25,8 +25,8 @@ with required headers, native reasoning, no caller retries or output caps.
 ## Preserve meaning through review
 
 **The LLM interprets; code verifies and applies explicit rules.** The reader
-identifies and quotes the list price and discount. Code checks the evidence
-and applies the list-price rule below. An unclear price stays unknown; column
+identifies and quotes each printed full price and its terms. Code checks the evidence
+and applies the source and expiry rules below. An unclear price stays unknown; column
 position, amount, keywords and filenames cannot establish what it means.
 
 Keep originals, mapping revision, public eligibility, locator, review inputs
@@ -71,7 +71,11 @@ reader maps the document's own names to these types.
 - Code computes the price per m² at both ends from those price/size pairs. The
   development's min/max is taken across its unit types.
 - Apply “newest list wins” within the verified tower, phase or building.
-  Serve the list price; record a separate offer as a discount.
+  Retain list, promotional, financing and cash prices with their source, date,
+  currency and printed conditions. A promotion can be the only current price.
+  Keep struck prices as historical evidence. Use an explicitly advertised
+  current price for the headline; where only alternatives are printed, show
+  their span with terms. Never derive a price from a discount percentage.
 - A unit with a price but no area in its row is still read; its area is the one
   printed for its type elsewhere in the document, else null.
 - The list's date is the date printed on it (quoted). If none is printed, it is

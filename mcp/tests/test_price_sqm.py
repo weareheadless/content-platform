@@ -838,7 +838,7 @@ class UnitRowShapeTest(unittest.TestCase):
         self.assertEqual(result["price_per_sqm"], {"1_bed": 31372.55})
         self.assertIn("computed from units: 1_bed=2", result["notes"])
 
-    def test_prompt_asks_for_priced_units_only_in_compact_arrays(self):
+    def test_prompt_asks_for_full_prices_and_status_in_objects(self):
         prompts = []
 
         def fake_llm(prompt, max_tokens=4000, **_kwargs):
@@ -854,14 +854,10 @@ class UnitRowShapeTest(unittest.TestCase):
                 price_sqm.extract_price_data("Test Dev", str(pl), [])
 
         prompt = prompts[0]
-        self.assertIn("transcribe EVERY unit that prints a list price", prompt)
-        self.assertIn("[unit, type, price, area_m2, status, currency, seller]", prompt)
-        self.assertIn(
-            '["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa"',
-            prompt)
+        self.assertIn("transcribe EVERY unit that prints a full price", prompt)
+        self.assertIn('"unit": "<unit label>"', prompt)
+        self.assertIn('"price_options": [', prompt)
         self.assertIn("sold or reserved is still wanted", prompt)
-        # No per-row objects, and no request to transcribe unpriced units.
-        self.assertNotIn('"unit":', prompt)
         self.assertNotIn("every unit row you can read", prompt)
 
 

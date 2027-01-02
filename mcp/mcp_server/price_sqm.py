@@ -44,7 +44,7 @@ EXTRA_SIZE_DOC_TYPES = {
 
 # Version stamped into the stored type_ranges_json envelope by the backfill
 # runner (as "<reader>@<version>") so a resume can tell which reader wrote it.
-PRICE_READER_VERSION = "2026-12-25"
+PRICE_READER_VERSION = "2027-01-01"
 
 # Namespace in `source_suppressions` for an explicitly reviewed corrupt price
 # reading. The key binds the suppression to the document content hash so a
@@ -281,14 +281,14 @@ def _plausible_per_sqm(value: float) -> bool:
 # The first five are always present (padded with null); ``currency`` and
 # ``seller`` (reader 2026-12-25) only when the answer gives them.
 UNIT_ROW_FIELDS = ("unit", "type", "price", "area_m2", "status")
-UNIT_ROW_EXTRA_FIELDS = ("currency", "seller")
+UNIT_ROW_EXTRA_FIELDS = ("currency", "seller", "price_options")
 UNKNOWN_UNIT_CURRENCY = "unknown"
 
 
 def normalize_unit_rows(units) -> list[dict]:
     """Return transcribed unit rows as dicts, from either answer shape.
 
-    The prompt asks for the compact array form
+    The prompt asks for objects. Legacy readers used the compact array form
     ``[unit, type, price, area_m2, status, currency, seller]``; a 5-item row
     (older readers) has no currency or seller, and an answer still in the
     older object form is accepted unchanged. Anything else is dropped.
@@ -328,7 +328,8 @@ def pricing_rows(units) -> list[dict]:
     rows = normalize_unit_rows(units)
     if not any(_is_resale(unit) for unit in rows):
         return rows
-    if any(not _is_resale(unit) and _unit_price(unit.get("price")) is not None
+    if any(not _is_resale(unit) and not unit.get("price_held") and
+           (_unit_price(unit.get("price")) is not None or unit.get("price_options"))
            for unit in rows):
         return [unit for unit in rows if not _is_resale(unit)]
     return rows
@@ -360,7 +361,7 @@ def unify_unit_currencies(result: dict, units: list[dict]) -> list[dict]:
     """
     named = Counter(
         _reader_currency(unit.get("currency")) for unit in units
-        if _unit_price(unit.get("price")) is not None
+        if (_unit_price(unit.get("price")) is not None or unit.get("price_options"))
         and _reader_currency(unit.get("currency")))
     target = _reader_currency(result.get("currency"))
     if target is None and named:
@@ -371,6 +372,23 @@ def unify_unit_currencies(result: dict, units: list[dict]) -> list[dict]:
     for unit in units:
         price = _unit_price(unit.get("price"))
         word = _unit_currency_word(unit.get("currency"))
+        if unit.get("price_options") and word and word != target:
+            options = []
+            for option in unit["price_options"]:
+                value = (currency_mod.convert(option["amount"], word, target)
+                         if target and word != UNKNOWN_UNIT_CURRENCY else None)
+                if value is None:
+                    break
+                options.append({**option, "converted_amount": round(value, 2),
+                                "converted_currency": target})
+            if len(options) != len(unit["price_options"]):
+                out.append({**unit, "price": None, "printed_price": price,
+                            "price_held": "option_currency_unavailable"})
+                held += 1
+                continue
+            unit = {**unit, "price_options": options}
+            if price is None:
+                converted += 1
         if price is None or word is None or word == target:
             out.append(unit)
             continue
@@ -449,7 +467,14 @@ def _group_type(value) -> str:
     return _canonical_unit_type(value) or UNKNOWN_TYPE
 
 
-def type_ranges_from_units(units) -> dict[str, dict]:
+def _live_options(unit, today):
+    """Full prices available on the requested date, in their original currency."""
+    return [opt for opt in unit.get("price_options", [])
+            if opt["kind"] != "struck" and
+            (not opt.get("valid_until") or opt["valid_until"] >= today.isoformat())]
+
+
+def type_ranges_from_units(units, *, today=None) -> dict[str, dict]:
     """Per-type min/max price with size, size range and priced unit count.
 
     Population is the transcribed rows with a positive list price, excluding
@@ -461,28 +486,38 @@ def type_ranges_from_units(units) -> dict[str, dict]:
     size_min_m2, size_max_m2, units_priced}}``. Rows may be compact arrays or
     legacy objects.
     """
-    groups: dict[str, list[tuple[dict, float, float | None]]] = {}
+    today = today or datetime.now(timezone.utc).date()
+    groups = {}
     for unit in pricing_rows(units):
         if _status_is_unavailable(unit.get("status")):
             continue
         price = _unit_price(unit.get("price"))
-        if price is None:
+        amounts = [price] if price is not None else []
+        if "price_options" in unit:
+            live = _live_options(unit, today)
+            if unit.get("price_held") or not live:
+                continue
+            if unit.get("printed_price", price) not in [o["amount"] for o in live]:
+                # When there is no single advertised price, the endpoints
+                # describe the printed plans, not a fabricated default plan.
+                amounts = [o.get("converted_amount", o["amount"]) for o in live]
+        if not amounts:
             continue
         area = _unit_area(unit.get("area_m2"))
         groups.setdefault(_group_type(unit.get("type")), []).append(
-            (unit, price, area))
+            (unit, min(amounts), area, max(amounts)))
     order = {name: index for index, name in enumerate(UNIT_TYPES)}
     ranges: dict[str, dict] = {}
     for unit_type in sorted(groups, key=lambda name: order.get(name, len(order))):
         rows = groups[unit_type]
         min_row = min(rows, key=lambda row: row[1])
-        max_row = max(rows, key=lambda row: row[1])
+        max_row = max(rows, key=lambda row: row[3])
         sizes = [row[2] for row in rows if row[2] is not None]
         ranges[unit_type] = {
             "min_price": min_row[1],
             "min_price_unit": min_row[0].get("unit"),
             "min_price_size_m2": min_row[2],
-            "max_price": max_row[1],
+            "max_price": max_row[3],
             "max_price_unit": max_row[0].get("unit"),
             "max_price_size_m2": max_row[2],
             "size_min_m2": min(sizes) if sizes else None,
@@ -715,6 +750,11 @@ def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
     ) or _currency_contradiction(envelope.get("currency_quote"), currency_code)
     if envelope.get("status_needs_image") and not suppressed:
         suppressed = "Unit availability depends on unverified page colours"
+    units = normalize_unit_rows(_decode_units(row.get("units_json")))
+    if any(u.get("price_options") for u in units):
+        types = type_ranges_from_units(units, today=today)
+        if not types and not suppressed:
+            suppressed = "No current available price options"
     return {
         # The stored row, kept so a consumer that needs what only the row holds
         # (the extraction `notes` with a type's unit count) can read it without
@@ -728,7 +768,8 @@ def _candidate_from_row(row: dict, today: date, conn=None) -> dict | None:
         # The transcribed unit rows. They are what an availability overlay is
         # applied to, so a candidate that states only statuses can still move a
         # newer/older priced list's units.
-        "units": normalize_unit_rows(_decode_units(row.get("units_json"))),
+        "units": units,
+        "today": today,
         "scope": str(envelope.get("scope") or "").strip() or None,
         "scope_key": _scope_key(envelope.get("scope")),
         "currency": currency_code,
@@ -775,6 +816,16 @@ def _served_group(candidate: dict) -> dict:
         "fx_as_of": None,
         "types": {},
     }
+    options = [
+        {**opt, "unit": unit.get("unit"), "type": unit.get("type"),
+         "currency": unit.get("currency") or currency_code}
+        for unit in pricing_rows(candidate.get("units"))
+        if not unit.get("price_held") and not _status_is_unavailable(unit.get("status"))
+        for opt in _live_options(unit, candidate["today"])
+    ]
+    if options:
+        group["price_options"] = options
+        group["source"]["document_hash"] = candidate["source_md5"]
     if candidate["stale"]:
         group["notice"] = {
             "en": PRICE_NOTICE_TEMPLATES["en"].format(as_of=candidate["as_of"]),
@@ -940,7 +991,7 @@ def _apply_availability_overlay(source: dict, candidates: list[dict]) -> None:
     if not overridden:
         return
     source["units"] = units
-    source["types"] = type_ranges_from_units(units)
+    source["types"] = type_ranges_from_units(units, today=source.get("today"))
     # A price source is chosen for pricing at least one available unit; a
     # status overlay can mark every remaining one sold, and then this list no
     # longer states a price at all.
@@ -982,6 +1033,10 @@ def history_withheld(dev_slug: str, conn=None) -> bool:
 def _copy_reading(c: dict) -> tuple:
     # Excerpt wording and transcription order aren't inventory facts.
     units = [{k: v for k, v in u.items() if k != "quote"} for u in c["units"]]
+    for unit in units:
+        if unit.get("price_options"):
+            unit["price_options"] = sorted(unit["price_options"],
+                                           key=lambda o: json.dumps(o, sort_keys=True))
     units.sort(key=lambda u: json.dumps(u, sort_keys=True))
     return (c["scope_key"], c["currency"], c["currency_basis"],
             c["as_of"] if c["date_basis"] == "printed" else None,
@@ -1441,7 +1496,9 @@ Answer exactly these questions from this document:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the document has NO unit prices, use null.
 
-2) UNIT ROWS — transcribe EVERY unit that prints a list price (area_m2 null when
+2) UNIT ROWS — transcribe EVERY unit that prints a full price, even if only
+   promotional or financing-dependent. Exclude deposits and instalments as
+   prices. Include the exact printed expiry in condition_quote (area_m2 null when
    no total area is printed for it; when the total area is printed once for its
    prototype or type elsewhere in the document, use that figure), and also the
    units that print a sale status with no price. A unit
@@ -1450,7 +1507,17 @@ Answer exactly these questions from this document:
    is transcribed with price null and area_m2 only when an area is printed for
    it. A unit that HAS a price and is marked sold or reserved is still wanted:
    its status is what excludes it from the computation.
-   Each row is a 7-item array: [unit, type, price, area_m2, status, currency, seller]
+    Each row is an object with unit, type, price, area_m2, status, currency, seller,
+    and price_options. price_options is a list of every printed full unit price
+    for this unit, including list, promotion, financing, cash, struck/historical,
+    and other alternatives. Use condition_quotes for additional exact excerpts
+    when plan terms, sale limits or exclusions appear separately. Each option has amount (plain number), kind
+    ("list"|"promotion"|"financing"|"cash"|"struck"|"other"), condition
+    (plain-language summary or null), quote (the exact printed price quote,
+    including the amount), condition_quote (the exact printed condition text or
+    null), and valid_until (ISO date or null). Include conditional prices even
+    when eligibility or dates limit them. A struck-through price is historical
+    only and must never be treated as current.
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the document's own unit names, plan names and stated bedroom
@@ -1468,12 +1535,12 @@ Answer exactly these questions from this document:
      gives the n_bed type, even for a top-floor unit, unless the row itself is
      labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
-   - price: the FULL LIST PRICE for that unit as a plain number, exactly as printed
-     in that unit's own currency (see currency below and NUMBER FORMATS in the
-     rules); never convert it. Null when the unit prints no price.
-     When the document prints both a list price ("Precio de Lista") and an offer,
-     promotion or discounted price, the LIST price is the price (owner decision
-     2026-12-20); record the offer in "discounts";
+    - price: the single current printed full unit price as a plain number, in
+      that unit's own currency. Never use a struck-through/historical amount,
+      derive an amount, or choose among alternative plans. If a clearly
+      advertised current offer replaces a struck-through price, use that offer.
+      If there is no single advertised current price, use null and retain all
+      printed amounts in price_options;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the document gives a total; never a lot/land area. If the document
      uses square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
@@ -1541,11 +1608,18 @@ Return ONLY JSON:
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
   "currency_quote": "exact printed text that states the currency" or null,
-  "units": [
-    ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
-     number, number, "available|sold|reserved" or null,
-     "MXN|USD|CAD|EUR|unknown", "developer|resale" or null]
-  ],
+   "units": [
+     {{"unit": "<unit label>", "type": "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa|unknown",
+       "price": number or null, "area_m2": number or null,
+       "status": "available|sold|reserved" or null,
+       "currency": "MXN|USD|CAD|EUR|unknown", "seller": "developer|resale" or null,
+       "price_options": [{{"amount": number,
+         "kind": "list|promotion|financing|cash|struck|other",
+         "condition": "summary" or null, "quote": "exact printed quote including amount",
+         "condition_quote": "exact printed condition" or null,
+         "condition_quotes": ["additional exact condition excerpts"],
+         "valid_until": "YYYY-MM-DD" or null}}]}}
+   ],
   "status_needs_image": true or false,
   "size_m2_min": number or null,
   "size_m2_max": number or null,
@@ -1560,15 +1634,15 @@ Return ONLY JSON:
 Rules:
 - NEVER invent values. If price or size data is missing, say so in notes and leave
   the field empty/null.
-- Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
-- When one unit has several prices for different payment schemes (columns such
-  as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
-  the FULL LIST PRICE: the highest price for that unit, the one paid without a
-  large upfront payment. Never use a cash or upfront-discount column.
-- A list price printed beside an offer, promotion or already-discounted price
-  ("Precio de Lista" next to "Precio oferta", "descuento ... ya aplicado"), even
-  when struck through, is the price (owner decision 2026-12-20). Record the offer
-  or promotion in "discounts" with its text.
+- Do NOT count deposits or reservation fees as unit prices. Do capture every
+  printed full unit price under price_options, including conditional financing,
+  cash, promotion and discount prices, with exact quote and condition text.
+- Do not infer which plan is preferred or choose the highest/lowest alternative.
+  Use price only when one current price is explicitly advertised as the unit's
+  current price; otherwise price is null while price_options retains them.
+- Struck-through prices are historical only (kind "struck"), never current.
+  When an explicitly advertised current offer replaces a struck price, set price
+  to that offer and retain both options. Preserve discounts in "discounts".
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
 - Currency: "currency" is the currency of the list's prices; when units are
@@ -1763,7 +1837,9 @@ Answer exactly these questions from the pages:
    Format: "11,014,764 - 40,853,686 MXN", or "from 11,014,764 MXN" if all units cost the same.
    If the pages have NO unit prices, use null.
 
-2) UNIT ROWS — transcribe EVERY unit that prints a list price (area_m2 null when
+2) UNIT ROWS — transcribe EVERY unit that prints a full price, even if only
+   promotional or financing-dependent. Exclude deposits and instalments as
+   prices. Include the exact printed expiry in condition_quote (area_m2 null when
    no total area is printed for it; when the total area is printed once for its
    prototype or type elsewhere in the document, use that figure), and also the
    units that print a sale status with no price. A unit
@@ -1772,7 +1848,17 @@ Answer exactly these questions from the pages:
    transcribed with price null and area_m2 only when an area is printed for it.
    A unit that HAS a price and is marked sold or reserved is still wanted: its
    status is what excludes it from the computation.
-   Each row is a 7-item array: [unit, type, price, area_m2, status, currency, seller]
+    Each row is an object with unit, type, price, area_m2, status, currency, seller,
+    and price_options. price_options is a list of every printed full unit price
+    for this unit, including list, promotion, financing, cash, struck/historical,
+    and other alternatives. Use condition_quotes for additional exact excerpts
+    when plan terms, sale limits or exclusions appear separately. Each option has amount (plain number), kind
+    ("list"|"promotion"|"financing"|"cash"|"struck"|"other"), condition
+    (plain-language summary or null), quote (the exact printed price quote,
+    including the amount), condition_quote (the exact printed condition text or
+    null), and valid_until (ISO date or null). Include conditional prices even
+    when eligibility or dates limit them. A struck-through price is historical
+    only and must never be treated as current.
    - unit: the unit label exactly as printed;
    - type: one of "studio", "1_bed", "2_bed", "3_bed", "4_bed", "penthouse", "villa",
      "unknown". Use the pages' own unit names, plan names and stated bedroom
@@ -1790,12 +1876,12 @@ Answer exactly these questions from the pages:
      gives the n_bed type, even for a top-floor unit, unless the row itself is
      labelled penthouse/PH. When nothing printed tells
      the type, use "unknown" (the unit is still transcribed);
-   - price: the FULL LIST PRICE for that unit as a plain number, exactly as printed
-     in that unit's own currency (see currency below and NUMBER FORMATS in the
-     rules); never convert it. Null when the unit prints no price.
-     When the document prints both a list price ("Precio de Lista") and an offer,
-     promotion or discounted price, the LIST price is the price (owner decision
-     2026-12-20); record the offer in "discounts";
+    - price: the single current printed full unit price as a plain number, in
+      that unit's own currency. Never use a struck-through/historical amount,
+      derive an amount, or choose among alternative plans. If a clearly
+      advertised current offer replaces a struck-through price, use that offer.
+      If there is no single advertised current price, use null and retain all
+      printed amounts in price_options;
    - area_m2: the TOTAL surface of that unit in square meters — interior plus terrace
      or balcony when the pages give a total; never a lot/land area. If the pages
      use square feet/sq ft, convert using 1 sq ft = 0.092903 m². Use null when no
@@ -1858,11 +1944,18 @@ Return ONLY JSON:
   "price_range": "..." or null,
   "currency": "MXN or USD or unknown",
   "currency_quote": "exact printed text that states the currency" or null,
-  "units": [
-    ["<unit label>", "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa" or null,
-     number, number, "available|sold|reserved" or null,
-     "MXN|USD|CAD|EUR|unknown", "developer|resale" or null]
-  ],
+   "units": [
+     {{"unit": "<unit label>", "type": "studio|1_bed|2_bed|3_bed|4_bed|penthouse|villa|unknown",
+       "price": number or null, "area_m2": number or null,
+       "status": "available|sold|reserved" or null,
+       "currency": "MXN|USD|CAD|EUR|unknown", "seller": "developer|resale" or null,
+       "price_options": [{{"amount": number,
+         "kind": "list|promotion|financing|cash|struck|other",
+         "condition": "summary" or null, "quote": "exact printed quote including amount",
+         "condition_quote": "exact printed condition" or null,
+         "condition_quotes": ["additional exact condition excerpts"],
+         "valid_until": "YYYY-MM-DD" or null}}]}}
+   ],
   "status_needs_image": true or false,
   "size_m2_min": number or null,
   "size_m2_max": number or null,
@@ -1877,15 +1970,15 @@ Return ONLY JSON:
 Rules:
 - NEVER invent values. If price or size data is missing, say so in notes and leave
   the field empty/null.
-- Do NOT count deposits, reservation fees, or payment-plan amounts as prices.
-- When one unit has several prices for different payment schemes (columns such
-  as 30/70, 50/50, 90/10, "contado", "financiado", or discount percentages), use
-  the FULL LIST PRICE: the highest price for that unit, the one paid without a
-  large upfront payment. Never use a cash or upfront-discount column.
-- A list price printed beside an offer, promotion or already-discounted price
-  ("Precio de Lista" next to "Precio oferta", "descuento ... ya aplicado"), even
-  when struck through, is the price (owner decision 2026-12-20). Record the offer
-  or promotion in "discounts" with its text.
+- Do NOT count deposits or reservation fees as unit prices. Do capture every
+  printed full unit price under price_options, including conditional financing,
+  cash, promotion and discount prices, with exact quote and condition text.
+- Do not infer which plan is preferred or choose the highest/lowest alternative.
+  Use price only when one current price is explicitly advertised as the unit's
+  current price; otherwise price is null while price_options retains them.
+- Struck-through prices are historical only (kind "struck"), never current.
+  When an explicitly advertised current offer replaces a struck price, set price
+  to that offer and retain both options. Preserve discounts in "discounts".
 - Record every discount, promotion or payment-plan discount the document states
   in "discounts", each with the exact text it came from.
 - Currency: "currency" is the currency of the list's prices; when units are
@@ -1976,7 +2069,7 @@ def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
         "notes": "",
     }
     seen_extras: set[str] = set()
-    seen_units: set[tuple] = set()
+    seen_units: dict[tuple, dict] = {}
     taken: set[str] = set()
     notes: list[str] = []
     size_mins: list[float] = []
@@ -1989,9 +2082,20 @@ def _merge_vision_price_batches(parsed_batches: list[dict]) -> dict:
         for unit in normalize_unit_rows(parsed.get("units")):
             key = _unit_row_dedupe_key(unit)
             if key in seen_units:
+                prior = seen_units[key]
+                if unit.get("price_options") or prior.get("price_options"):
+                    if (not key[0] or any(unit.get(k) != prior.get(k)
+                                          for k in ("currency", "seller", "status"))):
+                        merged["status_needs_image"] = True
+                        continue
+                    options = list(prior.get("price_options") or [])
+                    for option in unit.get("price_options") or []:
+                        if option not in options:
+                            options.append(option)
+                    prior["price_options"] = options
                 continue
-            seen_units.add(key)
-            merged["units"].append(unit)
+            seen_units[key] = dict(unit)
+            merged["units"].append(seen_units[key])
         if "price_range" not in taken and _present_text(parsed.get("price_range")):
             merged["price_range"] = parsed["price_range"]
             taken.add("price_range")
@@ -2612,7 +2716,7 @@ _NUMBER_TOKEN = re.compile(r"\d[\d.,]*")
 # A number printed with space, thin-space or apostrophe thousands separators:
 # `2 500 000`, `2'500'000`, `1 234 567.89`.
 _SPACED_NUMBER = re.compile(
-    r"(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f\u2009']\d{3})+(?:[.,]\d{1,3})?(?![\d])")
+    r"(?<![\d.,])\d{1,3}(?:[ \u00a0\u202f\u2009'´’]\d{3})+(?:[.,]\d{1,3})?(?![\d])")
 # `$ 4, 990, 000.00`: commas followed by a space.
 _COMMA_SPACED_NUMBER = re.compile(
     r"(?<![\d.,])\d{1,3}(?:,[ \u00a0]\d{3})+(?:\.\d{1,3})?(?![\d])")
@@ -2629,7 +2733,7 @@ def _token_values(token: str) -> list[float]:
     in the document"; it never supplies a value.
     """
     values: list[float] = []
-    compact = re.sub(r"[\s\u00a0\u202f\u2009']", "", token)
+    compact = re.sub(r"[\s\u00a0\u202f\u2009'´’]", "", token)
     for parsed in (_parse_price_cell(compact), _parse_surface_cell(compact, "")):
         if parsed is not None:
             values.append(parsed)
@@ -2663,6 +2767,49 @@ def _unit_status(value) -> str | None:
     return status or None
 
 
+def _checked_options(unit, text):
+    """Bind each full amount and its terms to the reader's own excerpts."""
+    if "price_options" not in unit:
+        return unit
+    options = []
+    raw = unit["price_options"]
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or item.get("kind") not in (
+                "list", "promotion", "financing", "cash", "struck", "other"):
+            continue
+        amount = _positive_number(item.get("amount"))
+        quote = _quote_text(item.get("quote"))
+        terms = _quote_text(item.get("condition_quote"))
+        extra = item.get("condition_quotes") or []
+        if not isinstance(extra, list) or any(not _quote_text(q) for q in extra):
+            continue
+        excerpts = [q for q in (quote, terms, *extra) if q]
+        until = item.get("valid_until")
+        if not amount or not quote or amount not in _numbers_in_text(quote):
+            continue
+        if (item.get("condition") or item["kind"] in ("financing", "cash")) and not (terms or extra):
+            continue
+        if text is not None and any(_normalize_whitespace(q) not in text
+                                    for q in excerpts):
+            continue
+        if until is not None:
+            expiry = _as_date(until)
+            if not expiry or expiry.isoformat() != until:
+                continue
+            forms = (expiry.strftime(fmt) for fmt in
+                     ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"))
+            if not any(form in q for form in forms for q in excerpts):
+                continue
+        options.append({"amount": amount, "kind": item["kind"], "quote": quote,
+                        "condition_quote": terms, "condition_quotes": extra, "valid_until": until,
+                        "condition": _quote_text(item.get("condition"))})
+    row = {**unit, "price_options": options}
+    live = _live_options(row, datetime.now(timezone.utc).date())
+    if _unit_price(row.get("price")) not in [opt["amount"] for opt in live]:
+        row["price"] = None
+    return row
+
+
 def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
     """Keep only unit rows the source text actually supports.
 
@@ -2683,10 +2830,12 @@ def _units_substantiated_by_text(units: list[dict], text: str) -> list[dict]:
             # No price: the row is evidence of a status (sold/reserved/
             # available) and nothing else. It must state one, and any area it
             # prints must still be in the text.
-            if status is None:
+            if status is None and not unit.get("price_options"):
                 continue
             if area is not None and not _number_appears_in_text(area, numbers):
-                continue
+                if not unit.get("price_options"):
+                    continue
+                unit = {**unit, "area_m2": None}
             kept.append(unit)
             continue
         if not _number_appears_in_text(price, numbers):
@@ -2706,7 +2855,7 @@ def _has_priced_unit_rows(result: dict) -> bool:
     if not isinstance(result, dict):
         return False
     for unit in normalize_unit_rows(result.get("units")):
-        if _unit_price(unit.get("price")) is not None:
+        if _unit_price(unit.get("price")) is not None or unit.get("price_options"):
             return True
     return False
 
@@ -3315,6 +3464,8 @@ def _apply_transcribed_units(result: dict, *, source_text: str | None,
             and "scope" not in result):
         return result
     units = normalize_unit_rows(result.get("units"))
+    normalized = _normalize_whitespace(source_text) if source_text is not None else None
+    units = [_checked_options(unit, normalized) for unit in units]
     if source_text is not None:
         units = _units_substantiated_by_text(units, source_text)
     # The printed figures are checked above; only then does code convert a
