@@ -498,6 +498,28 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
                  document_hash="a", source_kind="brochure"),
         ])
         self.assertEqual(reading, original_reading)
+        for proven in (False, True):
+            flat = dict(reading, data={"property_details": [dict(
+                kind="shared", en="Pool", es="Alberca", source_quote="Pool")]})
+            with mock.patch.object(catalog, "_verified_single_page", return_value=proven):
+                projected = catalog._current_property_details(
+                    [doc], [flat], document_text_by_id={"fid": "Pool"})
+            self.assertEqual(projected[0].get("source_pages"), [1] if proven else None)
+
+    def test_partial_export_does_not_number_original_pages(self):
+        import hashlib
+        import fitz
+        from mcp_server import catalog
+
+        with tempfile.TemporaryDirectory() as folder, fitz.open() as pdf:
+            path = Path(folder) / "original.pdf"
+            pdf.new_page()
+            pdf.new_page()
+            pdf.new_page().insert_text((72, 72), "Pool")
+            path.write_bytes(pdf.tobytes())
+            doc = dict(local_path=str(path), md5=hashlib.md5(path.read_bytes()).hexdigest())
+            pages = catalog._detail_citation_pages(doc, "Cover\fPool")
+            self.assertEqual(extract_info.matching_detail_pages(pages, "Pool"), [3])
 
     def test_detail_evidence_keeps_page_numbers_and_cannot_bridge_pages(self):
         detail = dict(kind="shared", en="Pool", es="Alberca", source_quote="Shared pool")

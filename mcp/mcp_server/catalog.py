@@ -817,14 +817,16 @@ def _current_property_details(documents, extractions, *, document_text_by_id=Non
         text = (document_text_by_id or {}).get(str(doc["drive_file_id"]), "")
         # An unchanged scan can recover page boundaries after the reading.
         # Recheck citations without editing the receipt or buying another read.
-        pages = extract_info.detail_pages(text) if items and "\f" in text.rstrip() else None
+        pages = _detail_citation_pages(doc, text) if items else None
         for item in items:
             if (not isinstance(item, dict) or not isinstance(item.get("source_quote"), str)
                     or not item["source_quote"].strip()):
                 continue
             identity = tuple(item.get(k) for k in ("kind", "en", "es"))
             if all(isinstance(s, str) and s.strip() for s in identity):
-                if pages:
+                if pages == []:
+                    item = {k: v for k, v in item.items() if k != "source_pages"}
+                elif pages:
                     matches = extract_info.matching_detail_pages(pages, item["source_quote"])
                     if not matches:
                         # Flattened text can join unrelated labels across a page break.
@@ -2537,6 +2539,32 @@ def _build_structured(slug: str, documents: list[dict],
     if resolved_view.get("suppressed_readings"):
         result["suppressed_readings"] = resolved_view["suppressed_readings"]
     return result
+
+
+def _detail_citation_pages(source, text):
+    """A partial OCR export may contain breaks that are not PDF page numbers."""
+    import hashlib
+    import fitz
+
+    if not text.strip():
+        return None
+    if "\f" not in text.rstrip():
+        return extract_info.detail_pages(text) if _verified_single_page(source) else None
+    pages = extract_info.detail_pages(text)
+    if not source.get("local_path") or not source.get("md5"):
+        return pages
+    try:
+        raw = Path(source["local_path"]).read_bytes()
+        if hashlib.md5(raw).hexdigest() != source["md5"]:
+            return pages
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
+            if pdf.page_count == len(pages):
+                return pages
+            original = "\f".join(page.get_text("text") for page in pdf)
+    except (OSError, ValueError, RuntimeError):
+        return pages
+    # Use the original for locators only; never overwrite richer stored OCR.
+    return extract_info.detail_pages(extract_info.public_document_text(original)) if original.strip() else []
 
 
 def _verified_single_page(source: dict) -> bool:
