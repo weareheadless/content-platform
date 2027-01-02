@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from mcp_server import (catalog, config, db, developer_entity, document_reads as reads,
                         extract_info, improve_drip, llm_chain, price_sqm, sync)
@@ -462,6 +462,12 @@ class DocumentReadTests(unittest.TestCase):
         ).fetchone()[0])
 
     def test_timeout_holds_same_bytes_across_drive_id_replay_without_fallback(self):
+        self._assert_timeout_replay(after_quota=False)
+
+    def test_quota_then_backup_timeout_holds_same_bytes_on_replay(self):
+        self._assert_timeout_replay(after_quota=True)
+
+    def _assert_timeout_replay(self, *, after_quota):
         db.insert_development({"slug": "dev", "name": "Fixture"},
                               lifecycle_state="active", canonical_source="test")
         dev = db.get_development("dev")
@@ -479,15 +485,17 @@ class DocumentReadTests(unittest.TestCase):
             api_key="fake-key", model="fake-model",
         )
         backup = llm_chain.Provider(
-            name="unused-backup", base_url="https://backup.invalid/v1",
+            name="backup", base_url="https://backup.invalid/v1",
             api_key="fake-key", model="backup-model",
         )
+        responses = [llm_chain.requests.Timeout("uncertain")]
+        if after_quota:
+            responses.insert(0, Mock(status_code=429, text="insufficient_quota"))
         with patch.object(sync.catalog, "effective_document_type",
                           return_value="brochure"), \
                 patch.object(llm_chain, "chat", _REAL_LLM_CHAT), \
                 patch.object(llm_chain, "chain", return_value=[provider, backup]), \
-                patch.object(llm_chain.requests, "post",
-                             side_effect=llm_chain.requests.Timeout("uncertain")) as post:
+                patch.object(llm_chain.requests, "post", side_effect=responses) as post:
             with self.assertRaises(llm_chain.LLMUnavailable):
                 sync.read_new_document(dev, original)
 
@@ -499,7 +507,8 @@ class DocumentReadTests(unittest.TestCase):
             self.assertFalse(attempted)
             self.assertIsNone(result)
 
-        self.assertEqual(post.call_count, 1)
+        self.assertEqual([call.kwargs["json"]["model"] for call in post.call_args_list],
+                         [provider.model, backup.model] if after_quota else [provider.model])
         request = self.conn.execute(
             "SELECT content_key,dev_slug,drive_file_id,pending_json,applied "
             "FROM document_read_requests WHERE content_key=?",
