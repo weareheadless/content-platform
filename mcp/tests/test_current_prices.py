@@ -247,6 +247,27 @@ class NewestListWinsTest(_WithDb):
         self.assertEqual(served["price"]["min_price"], 700_000)
         self.assertEqual(served["as_of"], "2026-11-15")
 
+    def test_removed_original_manifest_dates_only_identical_current_bytes(self):
+        db.insert_development({"slug": "dev", "name": "Fixture"},
+                              lifecycle_state="active", canonical_source="test")
+        self._row("copy", self._envelope(as_of=None),
+                  modified_time="2026-12-01T00:00:00Z")
+        manifest = [
+            {"drive_file_id": "removed", "md5": "md5-copy", "doc_type": "price_list",
+             "modified_time": "2026-04-22T19:25:32.000Z", "publicly_shareable": 1},
+            {"drive_file_id": "different", "md5": "other", "doc_type": "price_list",
+             "modified_time": "2025-01-01T00:00:00Z", "publicly_shareable": 1},
+        ]
+        db.save_publication_draft(
+            "dev", "mcp", generated_payload={"_source_manifest": manifest},
+            overrides={}, effective_payload={}, validation_result={}, content_hash="fixture")
+        group = self._served()["groups"][0]
+        self.assertEqual(group["as_of"], "2026-04-22")
+        self.assertTrue(group["stale"])
+        self.assertEqual(group["source"]["drive_file_id"], "copy")
+        self._conn.execute("DELETE FROM documents WHERE drive_file_id='copy'")
+        self.assertFalse(self._served()["groups"])
+
     def test_identical_undated_copies_keep_original_date_and_stale_notice(self):
         self._row("original", self._envelope(as_of=None),
                   created_at="2026-10-01 00:00:00",

@@ -988,8 +988,36 @@ def _copy_reading(c: dict) -> tuple:
             c["types"], units, c["discounts"], c["suppressed"])
 
 
+def _original_drive_dates(dev_slug: str, rows: list[dict], conn) -> None:
+    """Cap copy dates using generated snapshots, never their prices or overrides."""
+    earliest = {}
+    for row in rows:
+        digest, stamp = row.get("document_md5"), row.get("source_modified_time")
+        if digest and stamp:
+            earliest[digest] = min(stamp, earliest.get(digest, stamp))
+    if not earliest:
+        return
+    for digest, stamp in conn.execute(
+        """SELECT json_extract(j.value,'$.md5'), min(json_extract(j.value,'$.modified_time'))
+             FROM publication_drafts p, json_each(
+                 CASE WHEN json_valid(p.generated_payload_json) THEN p.generated_payload_json END,
+                 '$._source_manifest') j
+            WHERE p.dev_slug=? AND p.target='mcp' AND j.type='object'
+              AND json_extract(j.value,'$.doc_type') IN ('price_list','availability_map')
+              AND json_extract(j.value,'$.publicly_shareable')=1
+              AND json_extract(j.value,'$.drive_file_id') != ''
+              AND json_extract(j.value,'$.modified_time') GLOB '????-??-??T??:??:??*Z'
+              AND julianday(json_extract(j.value,'$.modified_time')) IS NOT NULL
+            GROUP BY json_extract(j.value,'$.md5')""", (dev_slug,)):
+        if digest in earliest and stamp < earliest[digest]:
+            for row in rows:
+                if row.get("document_md5") == digest:
+                    row["source_modified_time"] = stamp
+
+
 def _price_candidates(dev_slug: str, today: date, conn=None) -> list[dict]:
     rows = db.price_sqm_candidates(dev_slug, conn)
+    _original_drive_dates(dev_slug, rows, conn or db.get_conn())
     candidates = [c for c in (_candidate_from_row(row, today, conn) for row in rows) if c]
     # A copy's Drive timestamps cannot resolve contradictory readings of the
     # same bytes. Keep each affected scope blocked at its own list date.

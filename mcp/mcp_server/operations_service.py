@@ -809,6 +809,52 @@ def _gallery_key(item: dict) -> tuple[str, str]:
     return _url_path(item.get("url")), str(item.get("name") or "")
 
 
+def _image_rejection(doc: dict) -> str | None:
+    path = str(doc.get("local_path") or "")
+    if not path or not Path(path).is_file():
+        return "Image is not available locally"
+    kind = doc.get("doc_type_override") or doc.get("doc_type")
+    if kind in _DOCUMENT_TYPES or path.lower().endswith(".pdf"):
+        return f"Classified as a {kind or 'document'} document"
+    if path.lower().endswith(_VIDEO_SUFFIXES):
+        return "Video files are not marketing images"
+    if doc.get("is_real_estate") == 0:
+        return "Classifier rejected this as non-real-estate imagery"
+    if doc.get("fresh_tag") == "construction":
+        return "Construction-progress imagery is not in the marketing gallery"
+    if not catalog.is_marketing_image(doc) or not doc.get("md5"):
+        return "Image has no eligible listing source version"
+    return None
+
+
+def _gallery_sources_valid(dev_slug: str, gallery: list) -> bool:
+    # Legacy selections stored only name and signed URL. Ignore expiring
+    # query parameters, but require a unique current origin, path and name.
+    sources = {}
+    for doc in db.get_documents(dev_slug):
+        if not _is_image_document(doc) or not doc.get("local_path"):
+            continue
+        url = links.make_document_url(doc["local_path"])
+        key = (url.split("?", 1)[0], doc.get("drive_name") or Path(doc["local_path"]).name)
+        sources.setdefault(key, []).append(doc)
+    seen = set()
+    for item in gallery:
+        if not isinstance(item, dict):
+            return False
+        key = (str(item.get("url") or "").split("?", 1)[0], str(item.get("name") or ""))
+        matches = sources.get(key, [])
+        if len(matches) != 1:
+            return False
+        doc = matches[0]
+        identity = doc["drive_file_id"]
+        if (identity in seen or _image_rejection(doc)
+                or item.get("drive_file_id", identity) != identity
+                or item.get("document_hash", doc["md5"]) != doc["md5"]):
+            return False
+        seen.add(identity)
+    return True
+
+
 def _image_candidate_data(dev_slug: str) -> list[dict]:
     """Return source-backed gallery candidates without exposing local paths."""
     generated = build_mcp_generated_payload(dev_slug)
@@ -831,23 +877,11 @@ def _image_candidate_data(dev_slug: str) -> list[dict]:
         if not _is_image_document(doc):
             continue
         path = str(doc.get("local_path") or "")
-        lower_path = path.lower()
         url = links.make_document_url(path) if path else ""
         key = _gallery_key({"url": url, "name": doc.get("drive_name")})
         current_match = current_by_key.get(key)
         generated_match = generated_by_key.get(key)
-        reason = None
-        if not path or not Path(path).is_file():
-            reason = "Image is not available locally"
-        elif doc.get("doc_type") in _DOCUMENT_TYPES or (
-                doc.get("doc_type") == "other" and lower_path.endswith(".pdf")):
-            reason = f"Classified as a {doc.get('doc_type') or 'document'} document"
-        elif lower_path.endswith(_VIDEO_SUFFIXES):
-            reason = "Video files are not marketing images"
-        elif doc.get("is_real_estate") == 0:
-            reason = "Classifier rejected this as non-real-estate imagery"
-        elif doc.get("fresh_tag") == "construction":
-            reason = "Construction-progress imagery is not in the marketing gallery"
+        reason = _image_rejection(doc)
 
         selected_item = current_match[1] if current_match else None
         generated_item = generated_match[1] if generated_match else None
@@ -865,6 +899,7 @@ def _image_candidate_data(dev_slug: str) -> list[dict]:
         })
         candidates.append({
             "id": str(doc.get("drive_file_id") or ""),
+            "_document_hash": doc.get("md5"),
             "name": doc.get("drive_name") or Path(path).name,
             "url": url,
             "caption": (
@@ -1245,6 +1280,8 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
     gallery = payload.get("gallery") or []
     if len(gallery) < 5:
         blocker("images_required", "gallery", f"At least 5 usable marketing images are required; {len(gallery)} selected")
+    elif not _gallery_sources_valid(dev_slug, gallery):
+        blocker("gallery_source_invalid", "gallery", "Reselect images from current eligible listing sources")
     if source_state is None:
         source_state, scan, mapping, _ = _source_snapshot(dev)
     else:
@@ -1288,7 +1325,7 @@ def validate_mcp_payload(dev_slug: str, payload: dict, *,
             "region": not any(item["code"] == "region_required" for item in blockers),
             "price": not any(item["code"] == "price_required" for item in blockers),
             "description": not any(item["code"] == "description_required" for item in blockers),
-            "images": len(gallery) >= 5,
+            "images": not any(item["field"] == "gallery" for item in blockers),
             "source": source_state == "up_to_date",
         },
     }
@@ -1409,6 +1446,8 @@ def save_mcp_gallery(dev_slug: str, *, revision: int, images: list,
         if "caption" in image:
             caption = str(image.get("caption") or "").strip()
         selected.append({
+            "drive_file_id": image_id,
+            "document_hash": candidate["_document_hash"],
             "name": candidate["name"],
             "url": candidate["url"],
             "caption": caption[:240] if isinstance(caption, str) else None,
