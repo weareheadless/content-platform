@@ -301,6 +301,26 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_legacy_review_cannot_borrow_current_document_identity(self):
+        self._insert_document(md5="hash-1")
+        self._insert_mapping(revision=1)
+        db.save_fact_reading(_review_reading())
+        conn = db.get_conn()
+        composed = {"size_m2_min": 30, "size_m2_max": 50}
+        self.assertEqual(catalog._apply_fact_readings("d", dict(composed))["size_m2_min"], 20)
+        doc = db.get_document_by_drive_id("d", "doc-1")
+        for relevance in ("review", "mismatch", "developer"):
+            with self.subTest(relevance=relevance):
+                result = catalog._apply_fact_readings(
+                    "d", dict(composed), documents=[dict(doc, relevance=relevance)])
+                self.assertEqual(result["size_m2_min"], 30)
+        conn.execute("UPDATE fact_readings SET source_hash=NULL WHERE dev_slug='d'")
+        conn.commit()
+        result = catalog._apply_fact_readings("d", dict(composed))
+        self.assertEqual(result["size_m2_min"], 30)
+        self.assertNotIn("applied_readings", result)
+        self.assertIn("size_m2_min:development", db.get_active_fact_readings("d"))
+
     def test_a_reading_applies_while_its_source_hash_matches(self):
         self._insert_document(md5="hash-1")
         db.save_fact_reading(_reading(source_id="doc-1", source_hash="hash-1"))

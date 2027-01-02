@@ -2577,6 +2577,14 @@ def _apply_fact_readings(slug: str, structured: dict, *,
         project_hold = scope == "development" and reading.get("action") == "withhold"
         if scope != subject_kind and not project_hold:
             continue
+        if reading.get("method") == "review" and not project_hold:
+            source = documents_by_id.get(reading.get("source_id"))
+            if (not reading.get("source_hash") or not reading.get("review_input_hash")
+                    or not source or not db.public_source(source) or _developer_source(source)
+                    or mapping_revision is None or mapping.get("mapping_state") != "verified"
+                    or reading.get("mapping_revision") != mapping_revision):
+                suppressed.append({"field": field_name, "reason": "unverified review binding"})
+                continue
         if scope == "unit":
             locator = reading.get("locator") or {}
             source = documents_by_id.get(reading.get("source_id"))
