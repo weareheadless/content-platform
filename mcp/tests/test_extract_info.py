@@ -483,7 +483,7 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         details = [
             dict(kind="shared", en="Pool", es="Alberca", source_quote="Pool",
                  source_pages=[1]),
-            dict(kind="shared", en="Gym", es="Gimnasio", source_quote="Gym",
+            dict(kind="shared", en="Elevator lobby", es="Vestíbulo del elevador", source_quote="Elevator lobby",
                  source_pages=[1]),
         ]
         reading = dict(drive_file_id="fid", document_hash="a", doc_type="brochure",
@@ -491,14 +491,11 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         original_reading = dict(reading, data={"property_details": [dict(item) for item in details]})
 
         result = catalog._current_property_details(
-            [doc], [reading], document_text_by_id={"fid": "\fPool\fPool"})
+            [doc], [reading], document_text_by_id={"fid": "\fPool Elevator\flobby Pool"})
 
         self.assertEqual(result, [
             dict(details[0], source_pages=[2, 3], source_id="fid",
                  document_hash="a", source_kind="brochure"),
-            dict(kind="shared", en="Gym", es="Gimnasio", source_quote="Gym",
-                 source_id="fid", document_hash="a",
-                 source_kind="brochure"),
         ])
         self.assertEqual(reading, original_reading)
 

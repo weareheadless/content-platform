@@ -825,11 +825,11 @@ def _current_property_details(documents, extractions, *, document_text_by_id=Non
             identity = tuple(item.get(k) for k in ("kind", "en", "es"))
             if all(isinstance(s, str) and s.strip() for s in identity):
                 if pages:
-                    item = dict(item)
-                    item.pop("source_pages", None)
                     matches = extract_info.matching_detail_pages(pages, item["source_quote"])
-                    if matches:
-                        item["source_pages"] = matches
+                    if not matches:
+                        # Flattened text can join unrelated labels across a page break.
+                        continue
+                    item = dict(item, source_pages=matches)
                 details.setdefault(identity, dict(item, source_id=row["drive_file_id"],
                                                   document_hash=row["document_hash"],
                                                   source_kind=role))
