@@ -496,7 +496,15 @@ def _call_llm_json(prompt: str, *, dev_slug=None, ref=None) -> dict | None:
         messages=[{"role": "user", "content": prompt}],
         payload={"response_format": {"type": "json_object"}},
         purpose="document_facts", dev_slug=dev_slug, ref=ref)
-    result = json.loads(llm_chain.content_of(response))
+    content = llm_chain.content_of(response)
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError as exc:
+        # A stray backslash before a space is not a JSON escape. Preserve
+        # it literally so a changed quote still fails evidence verification.
+        if content[exc.pos:exc.pos + 2] != "\\ " or not exc.msg.startswith("Invalid \\escape"):
+            raise
+        result = json.loads(content[:exc.pos] + "\\" + content[exc.pos:])
     if isinstance(result, dict):
         result["_reader_model"] = provider.model
         return result

@@ -433,6 +433,16 @@ class CallLlmJsonBudgetTest(unittest.TestCase):
         self.assertNotIn("max_tokens", chat.call_args.kwargs["payload"])
         self.assertEqual(chat.call_args.kwargs["dev_slug"], "example")
 
+    def test_literal_backslash_does_not_repair_unsupported_quote(self):
+        content = r'{"property_details":[{"kind":"shared","en":"Pool","es":"Alberca","source_quote":"Shared\ pool"}]}'
+        response = {"choices": [{"message": {"content": content}}]}
+        with mock.patch("mcp_server.llm_chain.chat", return_value=(response, mock.Mock(model="reader"))) as chat:
+            result = extract_info._call_llm_json("prompt")
+        chat.assert_called_once()
+        self.assertEqual(result["property_details"][0]["source_quote"], r"Shared\ pool")
+        extract_info._verified_details(result, "Shared pool")
+        self.assertEqual(result["property_details"], [])
+
     def test_brochure_evidence(self):
         from mcp_server import catalog
         quote = "Price: $310,000 USD"
