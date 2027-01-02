@@ -304,6 +304,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   evidence. Two normal-reader/draft replays left both general area bounds
   unset, preserving price, gallery, accounting and the historical revision.
   This neither corrects a live record nor establishes an available size range.
+- **Maia, pinned revision 1809 (#27).** The exact brochure’s p.12
+  advertises an unspecified 36–144 m² typology span; p.15 labels the
+  20 m² figure as the hotel suite’s interior and total. The exact
+  penthouse type 02 plan (p.1) prints 148.04 m² interior, 40.12 m²
+  terrace and 188.16 m² total. Those scoped figures do not substantiate
+  the draft’s fused 20–148.04 m² range. Two isolated replays withheld
+  it without changing price, gallery, history or accounting.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
