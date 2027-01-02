@@ -279,6 +279,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   establish this lineage by equality; keep them open for evidence review.
   Both focused regressions failed on baseline and passed in the clean
   346-test matrix. No live verdicts changed or semantic approvals were inferred.
+- **Unmatched image sources (#27).** All seven available WebP caches fail
+  their original Drive checksums. IIK's one-bedroom render remains unverified.
+  Separate checksum-matched Aldea Premium plans (each p.1) give Lot 8
+  2,007.8671 m² and 20 assigned dwellings and Lot 10 1,679.4865 m² and
+  17 assigned dwellings. They neither name Mirea nor show current inventory.
+  Simulating review for the two plans and disputed flyer put the Mirea
+  draft on hold on two passes with price, unset lot area and accounting intact.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.
