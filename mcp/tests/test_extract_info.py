@@ -105,6 +105,25 @@ class AmenityInterpretationTest(unittest.TestCase):
                     self.assertEqual(result["amenities"], [])
 
 
+class PriceInterpretationTest(unittest.TestCase):
+    def test_reader_abstention_is_not_replaced_with_a_deposit_or_guessed_currency(self):
+        text = ("This sheet describes a 68 m² apartment and its reservation terms. "
+                "The reservation deposit is $100,000. The asking price is not listed.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sheet.txt"
+            path.write_text(text, encoding="utf-8")
+            with mock.patch.object(extract_info, "_call_llm_json", return_value={
+                "price_range": None, "currency": "unknown", "confidence": 0.5,
+            }) as reader:
+                result = extract_info.extract_document_info(
+                    "Example", {"doc_type": "price_list", "text_path": str(path)},
+                )
+        reader.assert_called_once()
+        self.assertIsNone(result["price_range"])
+        self.assertEqual(result["currency"], "unknown")
+        self.assertEqual(result["confidence"], 0.5)
+
+
 class SourceFactsTest(unittest.TestCase):
     def test_wide_blank_columns_preserve_dimension_matches_and_quotes(self):
         blank = " " * 256

@@ -368,6 +368,13 @@ extraction. Keep it off during recovery. Use saved source evidence first.
   swimming pool on both old paths; neither now does. The 158-test isolated
   extractor/catalog/sync matrix passed. Existing saved readings were not
   repurchased or rewritten.
+- **Narrative price abstention (#27, #28).** Removed the duplicate price
+  authority in the narrative reader: neither table position nor scanning
+  every dollar amount can replace the model’s missing price. The new
+  regression previously turned a $100,000 deposit into “from 100,000 MXN”;
+  it now preserves the unknown price and currency without a second call.
+  The typed pricing path and benchmark are unchanged; 244 focused tests
+  passed in isolation.
 - **Currency reuse (#28).** Currency fallback now ignores both marked
   vision-only narratives and exact archive matches that lost the marker.
   Independently printed or converted typed prices keep their currency.

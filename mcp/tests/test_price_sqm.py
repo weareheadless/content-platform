@@ -787,28 +787,6 @@ class UnitCurrencyAndSellerTest(unittest.TestCase):
         self.assertEqual(result["currency"], "USD")
 
 
-class ExtractPriceRangeFromPricesTest(unittest.TestCase):
-    def test_extracts_min_max_from_dollar_prices(self):
-        text = "$11,014,764\nfoo\n$44,472,901\n$15,000,000"
-        r = price_sqm.extract_price_range_from_prices(text)
-        self.assertIsNotNone(r)
-        self.assertEqual(r["price_min"], 11014764.0)
-        self.assertEqual(r["price_max"], 44472901.0)
-        # Currency defaulted to MXN because most Riviera Maya prices are MXN.
-        self.assertEqual(r["currency"], "MXN")
-
-    def test_returns_none_when_no_prices(self):
-        r = price_sqm.extract_price_range_from_prices("no prices here")
-        self.assertIsNone(r)
-
-    def test_ignores_small_numbers(self):
-        # Prices below 10k (fees, taxes) are ignored — only unit prices count.
-        text = "maintenance $350\nunit $12,345,678"
-        r = price_sqm.extract_price_range_from_prices(text)
-        self.assertEqual(r["price_min"], 12345678.0)
-        self.assertEqual(r["price_max"], 12345678.0)
-
-
 class ExtractSizeRangeOnlyTest(unittest.TestCase):
     def test_table_path_does_not_call_llm(self):
         text = (

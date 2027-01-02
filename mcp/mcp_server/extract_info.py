@@ -1379,55 +1379,6 @@ def extract_document_info(dev_name: str, doc: dict) -> dict | None:
     # corporate portfolio brochure). Never adds, only removes clear noise.
     result["amenities"] = verify_amenities(result["amenities"], text)
 
-    # Legacy callers can use local text only. Never buy a second reading.
-    if not result.get("price_range") and doc_type == "price_list":
-        from .price_sqm import _text_has_size_markers
-        # Only treat the doc as a real price list when it also lists sizes
-        # (m² / sq.ft). Payment-term/cover docs (e.g. "RESERVA CON $100,000
-        # MXN") have prices but no sizes — scanning them yields a misleading
-        # single-value price_range.
-        looks_like_price_list = bool(text) and _text_has_size_markers(text)
-
-        # Try markdown table parser first (instant, no API cost).
-        if text:
-            try:
-                from .price_sqm import extract_price_range_from_markdown
-                pr_result = extract_price_range_from_markdown(text)
-                if pr_result:
-                    pmin = pr_result.get("price_min")
-                    pmax = pr_result.get("price_max")
-                    currency = pr_result.get("currency") or result.get("currency", "unknown")
-                    if pmin is not None and pmax is not None:
-                        if pmin == pmax:
-                            result["price_range"] = f"from {pmin:,.0f} {currency}"
-                        else:
-                            result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
-                        result["currency"] = currency
-                        if result.get("confidence") is not None and result["confidence"] < 0.7:
-                            result["confidence"] = 0.7
-            except Exception:
-                pass
-        # Generic `$`-range fallback: scan the whole text for `$`-prefixed
-        # prices (works on ANY price list layout). Cheap, no API cost.
-        if not result.get("price_range") and looks_like_price_list:
-            try:
-                from .price_sqm import extract_price_range_from_prices
-                pr_result = extract_price_range_from_prices(text)
-                if pr_result:
-                    pmin = pr_result.get("price_min")
-                    pmax = pr_result.get("price_max")
-                    currency = pr_result.get("currency") or result.get("currency", "unknown")
-                    if pmin is not None and pmax is not None:
-                        if pmin == pmax:
-                            result["price_range"] = f"from {pmin:,.0f} {currency}"
-                        else:
-                            result["price_range"] = f"{pmin:,.0f} - {pmax:,.0f} {currency}"
-                        result["currency"] = currency
-                        if result.get("confidence") is not None and result["confidence"] < 0.7:
-                            result["confidence"] = 0.7
-            except Exception:
-                pass
-
     return result
 
 

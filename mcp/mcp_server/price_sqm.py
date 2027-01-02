@@ -3736,69 +3736,6 @@ def _detect_european_format(lines: list[str], start: int,
     return european_hits > us_hits
 
 
-def extract_price_range_from_markdown(text: str) -> dict | None:
-    """Extract min/max prices from markdown tables deterministically.
-
-    Uses the same _parse_markdown_tables function to find all price values,
-    then returns the min and max. No LLM needed.
-
-    Returns {"price_min": float, "price_max": float, "currency": str} or None.
-    """
-    rows = _parse_markdown_tables(text)
-    if not rows:
-        return None
-
-    prices = []
-    currency = None
-    for _, cells, m2_val, price_val, cur in rows:
-        if price_val is not None and 10000 <= price_val <= 1e10:
-            prices.append(price_val)
-            if cur and cur != "unknown":
-                currency = cur
-
-    if not prices:
-        return None
-
-    # Also detect currency from the original text.
-    if not currency:
-        currency = _detect_currency_from_text(text)
-
-    return {
-        "price_min": min(prices),
-        "price_max": max(prices),
-        "currency": currency or "unknown",
-    }
-
-
-def extract_price_range_from_prices(text: str) -> dict | None:
-    """Extract min/max prices from ANY price list by scanning `$` values.
-
-    Format-agnostic fallback: scans the whole text for `$`-prefixed numbers
-    (e.g. "$11,014,764", "$ 7,276,933.78") and returns the min and max.
-    Works on any price list regardless of layout (markdown, columnar, OCR
-    line-per-field). No LLM needed.
-
-    Returns {"price_min": float, "price_max": float, "currency": str} or None.
-    """
-    prices = []
-    for m in re.finditer(r"\$\s*([\d,]+(?:\.\d+)?)", text):
-        try:
-            v = float(m.group(1).replace(",", ""))
-            if 10000 <= v <= 1e10:
-                prices.append(v)
-        except ValueError:
-            continue
-
-    if not prices:
-        return None
-
-    return {
-        "price_min": min(prices),
-        "price_max": max(prices),
-        "currency": _detect_currency_from_text(text),
-    }
-
-
 def is_weak_price_sqm(row: dict | None) -> bool:
     """True if a stored price_sqm row is a weak vision estimate worth re-extracting.
 
