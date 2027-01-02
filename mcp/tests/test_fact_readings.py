@@ -301,6 +301,23 @@ class DiffTest(_DbTest):
 
 
 class ReadingCurrencyTest(_DbTest):
+    def test_changed_review_identity_cannot_override_current_evidence(self):
+        self._insert_document()
+        self._insert_mapping()
+        saved = db.save_fact_reading(_review_reading(locator={"page": 1}))
+        with self.assertRaisesRegex(ValueError, "locator hash"):
+            db.save_fact_reading(_review_reading(
+                locator={"page": 2}, locator_hash=saved["locator_hash"]))
+        for column, changed in (("locator_json", '{"page":2}'), ("input_hash", "other")):
+            with self.subTest(column=column):
+                with db.transaction() as conn:
+                    conn.execute("UPDATE fact_readings SET locator_json=?, input_hash=? WHERE id=?",
+                                 ('{"page":1}', saved["input_hash"], saved["id"]))
+                    conn.execute(f"UPDATE fact_readings SET {column}=? WHERE id=?", (changed, saved["id"]))
+                result = catalog._apply_fact_readings("d", {"size_m2_min": 30, "size_m2_max": 50})
+                self.assertEqual(result["size_m2_min"], 30)
+                self.assertNotIn("applied_readings", result)
+
     def test_review_area_correction_uses_bound_readings_and_evidence_metadata(self):
         self._insert_document()
         self._insert_mapping()

@@ -3055,7 +3055,9 @@ def _save_fact_reading(conn: sqlite3.Connection, record: dict, *,
     mapping_revision = record.get("mapping_revision")
     if mapping_revision is None:
         mapping_revision = _current_mapping_revision(dev_slug)
-    locator_hash = record.get("locator_hash") or _locator_hash(locator)
+    locator_hash = _locator_hash(locator)
+    if record.get("locator_hash") and record["locator_hash"] != locator_hash:
+        raise ValueError("the supplied locator hash does not match the locator")
     material = {
         "dev_slug": dev_slug,
         "field_name": field_name,
@@ -3350,6 +3352,11 @@ def fact_reading_is_current(reading: dict, *,
     locator = reading.get("locator")
     locator = locator if isinstance(locator, dict) else {}
     bound_manifest = str(locator.get("source_manifest_hash") or "").strip()
+    if reading.get("method") == "review" and source_hash and reading.get("action") == "value":
+        if reading.get("locator_hash") != _locator_hash(locator):
+            return False, "review locator hash mismatch"
+        if reading.get("input_hash") != facts.reading_hash(reading):
+            return False, "review reading identity mismatch"
     if "dispute_manifests" in reading and (
             not source_manifest_hash or source_manifest_hash not in reading["dispute_manifests"]):
         return False, "dispute source manifest changed or unavailable"
