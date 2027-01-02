@@ -979,9 +979,34 @@ def history_withheld(dev_slug: str, conn=None) -> bool:
     return False
 
 
+def _copy_reading(c: dict) -> tuple:
+    # Excerpt wording and transcription order aren't inventory facts.
+    units = [{k: v for k, v in u.items() if k != "quote"} for u in c["units"]]
+    units.sort(key=lambda u: json.dumps(u, sort_keys=True))
+    return (c["scope_key"], c["currency"], c["currency_basis"],
+            c["as_of"] if c["date_basis"] == "printed" else None,
+            c["types"], units, c["discounts"], c["suppressed"])
+
+
 def _price_candidates(dev_slug: str, today: date, conn=None) -> list[dict]:
     rows = db.price_sqm_candidates(dev_slug, conn)
-    return [c for c in (_candidate_from_row(row, today, conn) for row in rows) if c]
+    candidates = [c for c in (_candidate_from_row(row, today, conn) for row in rows) if c]
+    # A copy's Drive timestamps cannot resolve contradictory readings of the
+    # same bytes. Keep each affected scope blocked at its own list date.
+    # Native sheet timestamps, unlike MD5s, are local to one Drive ID.
+    copies = {}
+    for candidate in candidates:
+        digest = candidate["row"].get("document_md5")
+        if digest:
+            copies.setdefault(digest, []).append(candidate)
+    for group in copies.values():
+        if len(group) < 2 or not any(c["priced"] or c["units"] for c in group):
+            continue
+        first = _copy_reading(group[0])
+        if any(_copy_reading(c) != first for c in group[1:]):
+            for c in group:
+                c["suppressed"] = c["suppressed"] or "Conflicting readings of identical source bytes"
+    return candidates
 
 
 def _served_candidates(dev_slug: str, today: date,

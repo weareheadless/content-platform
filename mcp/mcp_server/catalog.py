@@ -1491,6 +1491,10 @@ def build_candidate_payload(dev_slug: str) -> dict:
         item.get("field") for item in unresolved_entries
         if item.get("status") == "withheld"
     }
+    if structured.get("price_list_blocked"):
+        # A suppressed current list is not an ordinary missing observation.
+        # Keep approved history intact without retyping it as today's ask.
+        reviewed_withheld.update(("price_range", "currency"))
     resolution = structured.setdefault("resolution", {})
     if not isinstance(resolution, dict):
         resolution = {}
@@ -2506,6 +2510,8 @@ def _build_structured(slug: str, documents: list[dict],
     }
     if resolved_view.get("applied_readings"):
         result["applied_readings"] = resolved_view["applied_readings"]
+    if current.get("blocked") and not current_price and not price_range and not explicit_resale_development:
+        result["price_list_blocked"] = current["blocked"]
     if resolved_view.get("suppressed_readings"):
         result["suppressed_readings"] = resolved_view["suppressed_readings"]
     return result

@@ -318,6 +318,140 @@ class ResolveCurrencyTest(_WithTempDb):
         self.assertEqual(cur, "MXN")
         self.assertIsNone(warn)
 
+    def test_inferred_currency_stays_inferred_when_current_prices_are_served(self):
+        # Woha-style "$" readings carry a currency inference in the stored
+        # reader envelope. They may remain a served current-price candidate,
+        # but must not be upgraded to printed evidence by that projection.
+        self._conn.execute("ALTER TABLE documents ADD COLUMN mime_type TEXT")
+        self._conn.execute(
+            """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5,
+                                      created_at, modified_time, drive_name)
+               VALUES ('aak','woha','price_list','woha-v1','2026-11-14',
+                       '2026-11-14T00:00:00Z','woha.pdf')"""
+        )
+        self._conn.commit()
+        envelope = {
+            "as_of": "2026-11-01",
+            "currency": "MXN",
+            "currency_basis": "inferred",
+            "input": "text",
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {
+                "2_bed": {
+                    "min_price": 10649509, "min_price_size_m2": 117,
+                    "max_price": 14508368, "max_price_size_m2": 120,
+                    "size_min_m2": 112, "size_max_m2": 120,
+                    "units_priced": 23,
+                },
+            },
+        }
+        db.upsert_price_sqm(
+            "aak", "woha", "MXN", {},
+            source_md5="woha-v1", type_ranges_json=json.dumps(envelope),
+        )
+
+        served = price_sqm.current_prices("aak")
+        self.assertEqual(served["currency"], "MXN")
+        self.assertEqual(served["groups"][0]["currency_basis"], "inferred")
+        self.assertEqual(served["price"]["min_price"], 10649509)
+
+    def test_same_revision_conflicting_drive_ids_are_not_served_as_inventory(self):
+        self._conn.execute("ALTER TABLE documents ADD COLUMN mime_type TEXT")
+        for file_id in ("copy-a", "copy-b"):
+            self._conn.execute(
+                """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5,
+                                          created_at, modified_time, drive_name)
+                   VALUES ('aak',?,'price_list','same-revision','2026-11-14',
+                           '2026-11-14T00:00:00Z',?)""",
+                (file_id, f"{file_id}.pdf"),
+            )
+        self._conn.commit()
+
+        def store(file_id, low, high, unit):
+            envelope = {
+                "as_of": "2026-11-01",
+                "currency": "MXN",
+                "currency_basis": "printed",
+                "input": "text",
+                "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+                "types": {
+                    "2_bed": {
+                        "min_price": low, "min_price_unit": unit,
+                        "min_price_size_m2": 100,
+                        "max_price": high, "max_price_unit": unit,
+                        "max_price_size_m2": 120,
+                        "size_min_m2": 100, "size_max_m2": 120,
+                        "units_priced": 2,
+                    },
+                },
+            }
+            db.upsert_price_sqm(
+                "aak", file_id, "MXN", {}, source_md5="same-revision",
+                type_ranges_json=json.dumps(envelope),
+                units_json=json.dumps([
+                    {"unit": unit, "type": "2_bed", "price": low,
+                     "area_m2": 100, "status": "available"},
+                    {"unit": f"{unit}-2", "type": "2_bed", "price": high,
+                     "area_m2": 120, "status": "available"},
+                ]),
+            )
+
+        store("copy-a", 5_000_000, 6_000_000, "101")
+        store("copy-b", 9_000_000, 10_000_000, "201")
+        conflict = price_sqm.current_prices("aak")
+        self.assertIsNone(conflict["price"])
+        self.assertEqual(conflict["groups"], [])
+        self.assertIn("Conflicting readings", conflict["reason"])
+        self.assertEqual(price_sqm.current_rows("aak"), [])
+
+    def test_same_revision_identical_drive_id_duplicates_serve_once(self):
+        self._conn.execute("ALTER TABLE documents ADD COLUMN mime_type TEXT")
+        for file_id in ("copy-a", "copy-b"):
+            self._conn.execute(
+                """INSERT INTO documents (dev_slug, drive_file_id, doc_type, md5,
+                                          created_at, modified_time, drive_name)
+                   VALUES ('aak',?,'price_list','same-revision','2026-11-14',
+                           '2026-11-14T00:00:00Z',?)""",
+                (file_id, f"{file_id}.pdf"),
+            )
+        self._conn.commit()
+        envelope = {
+            "as_of": "2026-11-01",
+            "currency": "MXN",
+            "currency_basis": "printed",
+            "input": "text",
+            "reader": f"text@{price_sqm.PRICE_READER_VERSION}",
+            "types": {
+                "2_bed": {
+                    "min_price": 5_000_000, "min_price_unit": "101",
+                    "min_price_size_m2": 100,
+                    "max_price": 6_000_000, "max_price_unit": "102",
+                    "max_price_size_m2": 120,
+                    "size_min_m2": 100, "size_max_m2": 120,
+                    "units_priced": 2,
+                },
+            },
+        }
+        units = [
+            {"unit": "101", "type": "2_bed", "price": 5_000_000,
+             "area_m2": 100, "status": "available"},
+            {"unit": "102", "type": "2_bed", "price": 6_000_000,
+             "area_m2": 120, "status": "available"},
+        ]
+        for file_id in ("copy-a", "copy-b"):
+            if file_id == "copy-b":
+                units.reverse()
+                units[0]["quote"] = "102 | 120 m²"
+            db.upsert_price_sqm(
+                "aak", file_id, "MXN", {}, source_md5="same-revision",
+                type_ranges_json=json.dumps(envelope),
+                units_json=json.dumps(units),
+            )
+
+        duplicate = price_sqm.current_prices("aak")
+        self.assertEqual(len(duplicate["groups"]), 1)
+        self.assertEqual(duplicate["price"]["min_price"], 5_000_000)
+
 
 class ExtractPriceDataTest(_WithTempDb):
     """The simple pipeline: one LLM call answers all price questions."""

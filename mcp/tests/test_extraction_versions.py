@@ -368,6 +368,24 @@ class CandidateBuilderTest(_Base):
             & set(candidate["structured"]["candidate_basis"]["changed"]),
         )
 
+    def test_suppressed_list_does_not_revive_approved_amount(self):
+        self._insert_document(text="Two bedroom residences.\n")
+        self._price_list()
+        approved = self._fresh_payload()
+        self.assertTrue(approved["structured"]["price_range"])
+        self._approve(approved)
+        digest = db.get_document_by_drive_id(self.slug, "d1")["md5"]
+        price_sqm.suppress_price_reading(
+            self.slug, "d1", digest, reason="conflicting amounts", actor="test")
+        candidate = catalog.build_candidate_payload(self.slug)
+        self.assertTrue(candidate["structured"]["price_list_blocked"])
+        self.assertIsNone(candidate["structured"]["price_range"])
+        self.assertIsNone(candidate["development"]["price_range"])
+        self.assertIsNone(candidate["typed_facts"]["price"].get("amount_min"))
+        self.assertNotIn("currency", self._kept(candidate))
+        self.assertEqual(db.get_latest_publication_revision(self.slug, "mcp")[
+            "payload"]["structured"]["price_range"], approved["structured"]["price_range"])
+
     def test_a_held_price_is_typed_from_evidence_not_the_build_clock(self):
         """A legacy approved revision has no typed price; the kept string is
         re-typed once, dated by the evidence, so the candidate is reproducible."""
