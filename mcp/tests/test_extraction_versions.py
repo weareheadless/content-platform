@@ -259,6 +259,22 @@ class StaleExtractionTest(_Base):
 
 
 class CandidateBuilderTest(_Base):
+    def test_replaced_list_or_resale_without_ask_cannot_inherit_project_price(self):
+        self._insert_document(md5="original")
+        self._price_list()
+        approved = self._fresh_payload()
+        self.assertTrue(approved["structured"]["price_range"])
+        self._approve(approved)
+        for status, digest in (("Development", "new"), ("Resale", "original")):
+            with self.subTest(status=status):
+                self._set_md5("d1", digest)
+                db.update_development_fields(self.slug, {"status": status})
+                candidate = catalog.build_candidate_payload(self.slug)
+                self.assertIsNone(candidate["structured"]["price_range"])
+                self.assertIsNone(candidate["development"]["price_range"])
+                self.assertIsNone(candidate["typed_facts"]["price"].get("amount_min"))
+                self.assertNotIn("price_range", self._kept(candidate))
+
     def test_pricing_sample_is_not_listing_size_evidence(self):
         self._insert_document()
         self._price_list()

@@ -1491,9 +1491,9 @@ def build_candidate_payload(dev_slug: str) -> dict:
         item.get("field") for item in unresolved_entries
         if item.get("status") == "withheld"
     }
-    if structured.get("price_list_blocked"):
-        # A suppressed current list is not an ordinary missing observation.
-        # Keep approved history intact without retyping it as today's ask.
+    if not _candidate_fresh_value(structured, "price_range"):
+        # Prices are present-tense claims. A removed list, suppression or
+        # missing exact-home ask must not turn history into a current price.
         reviewed_withheld.update(("price_range", "currency"))
     resolution = structured.setdefault("resolution", {})
     if not isinstance(resolution, dict):
